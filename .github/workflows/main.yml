@@ -199,6 +199,7 @@ jobs:
           # run time via git ls-remote. 'verified' uses the audited pins below for
           # NoMount, kernelsu/bakasu roots, and SUSFS; KernelSU-Next stays latest.
           COMMIT_MODE="${{ inputs.commit_mode || 'verified' }}"
+          SCHED_SUSFS="${{ inputs.use_susfs }}"
           echo "commit_mode=${COMMIT_MODE}"
 
           retry() {
