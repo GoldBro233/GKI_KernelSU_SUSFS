@@ -1,0 +1,397 @@
+name: Daily Shennong BakaSU GKI
+
+on:
+  schedule:
+    # Daily at 20:00 UTC (04:00 Beijing Time / UTC+8)
+    - cron: '0 20 * * *'
+  workflow_dispatch:
+    inputs:
+      os_patch_level:
+        description: 'GKI patch level for Xiaomi 14 Pro (6.1.157 = 2025-12; bump if Xiaomi OTA updates kernel)'
+        required: false
+        type: string
+        default: '2025-12'
+      force_build:
+        description: 'Force rebuild even if upstream BakaSU / SUSFS / kernel_patches have no new commits'
+        required: false
+        type: boolean
+        default: false
+      use_nomount:
+        description: 'Include NoMount feature'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: daily-shennong-bakasu
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check Upstream Updates
+    runs-on: ubuntu-latest
+    outputs:
+      need_build: ${{ steps.resolve.outputs.need_build }}
+      reason: ${{ steps.resolve.outputs.reason }}
+      os_patch_level: ${{ steps.resolve.outputs.os_patch_level }}
+      feature_set: ${{ steps.resolve.outputs.feature_set }}
+      bakasu_commit: ${{ steps.resolve.outputs.bakasu_commit }}
+      susfs_commit: ${{ steps.resolve.outputs.susfs_commit }}
+      kernel_patches_commit: ${{ steps.resolve.outputs.kernel_patches_commit }}
+      anykernel3_commit: ${{ steps.resolve.outputs.anykernel3_commit }}
+      droidspaces_commit: ${{ steps.resolve.outputs.droidspaces_commit }}
+      nomount_commit: ${{ steps.resolve.outputs.nomount_commit }}
+      manager_list: ${{ steps.manager.outputs.manager_list }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Resolve Upstream Commits and Compare With Last Release
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_PATCH_LEVEL: ${{ inputs.os_patch_level || '2025-12' }}
+          INPUT_FORCE: ${{ inputs.force_build }}
+          INPUT_NOMOUNT: ${{ inputs.use_nomount }}
+        run: |
+          set -euo pipefail
+
+          retry() {
+            local n=0
+            until [ "$n" -ge 5 ]; do
+              "$@" && return 0
+              n=$((n+1))
+              echo "retry $n/5 failed for: $*" >&2
+              sleep 5
+            done
+            return 1
+          }
+
+          resolve_sha() {
+            retry git ls-remote "$1" "$2" | awk '{print $1; exit}'
+          }
+
+          emit() {
+            if [ -z "$2" ] || ! [[ "$2" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Failed to resolve $1 (got: ${2:-empty})" >&2
+              exit 1
+            fi
+            echo "$1=$2" >> "$GITHUB_OUTPUT"
+          }
+
+          BAKASU_SHA="$(resolve_sha https://github.com/Baka-SU/BakaSU.git refs/heads/main)"
+          SUSFS_SHA="$(resolve_sha https://gitlab.com/simonpunk/susfs4ksu.git refs/heads/gki-android14-6.1)"
+          PATCHES_SHA="$(resolve_sha https://github.com/WildKernels/kernel_patches.git refs/heads/main)"
+          ANYKERNEL3_SHA="$(resolve_sha https://github.com/WildKernels/AnyKernel3.git refs/heads/gki-2.0)"
+          DROIDSPACES_SHA="$(resolve_sha https://github.com/ravindu644/Droidspaces-OSS.git refs/heads/main)"
+          NOMOUNT_SHA="$(resolve_sha https://github.com/maxsteeel/nomount.git refs/heads/dev)"
+
+          emit bakasu_commit "$BAKASU_SHA"
+          emit susfs_commit "$SUSFS_SHA"
+          emit kernel_patches_commit "$PATCHES_SHA"
+          emit anykernel3_commit "$ANYKERNEL3_SHA"
+          emit droidspaces_commit "$DROIDSPACES_SHA"
+          emit nomount_commit "$NOMOUNT_SHA"
+
+          PATCH_LEVEL="${INPUT_PATCH_LEVEL:-2025-12}"
+          echo "os_patch_level=${PATCH_LEVEL}" >> "$GITHUB_OUTPUT"
+
+          FEATURES="SUSFS+BBG+NET+DS+USBA+NTSync+Ptrace+Unicode+Misc+BPF"
+          if [ "${INPUT_NOMOUNT}" = "true" ]; then
+            FEATURES="SUSFS+NoMount+BBG+NET+DS+USBA+NTSync+Ptrace+Unicode+Misc+BPF"
+          fi
+          echo "feature_set=${FEATURES}" >> "$GITHUB_OUTPUT"
+
+          PREV_BODY="$(gh release view daily-shennong-bakasu --json body --jq '.body' 2>/dev/null || true)"
+          parse_marker() {
+            printf '%s\n' "$PREV_BODY" | sed -n "s/.*<!-- ${1}=\([^ ]*\) -->.*/\1/p" | sed -n '1p'
+          }
+
+          PREV_BAKASU="$(parse_marker BAKASU_SHA)"
+          PREV_SUSFS="$(parse_marker SUSFS_SHA)"
+          PREV_PATCHES="$(parse_marker PATCHES_SHA)"
+          PREV_PATCH_LEVEL="$(parse_marker PATCH_LEVEL)"
+
+          REASONS=()
+          if [ "${INPUT_FORCE}" = "true" ]; then
+            REASONS+=("force_build=true")
+          fi
+          if [ -z "$PREV_BODY" ]; then
+            REASONS+=("initial release")
+          else
+            [ "$BAKASU_SHA" != "$PREV_BAKASU" ] && REASONS+=("BakaSU updated (${PREV_BAKASU:0:8} -> ${BAKASU_SHA:0:8})")
+            [ "$SUSFS_SHA" != "$PREV_SUSFS" ] && REASONS+=("SUSFS updated (${PREV_SUSFS:0:8} -> ${SUSFS_SHA:0:8})")
+            [ "$PATCHES_SHA" != "$PREV_PATCHES" ] && REASONS+=("kernel_patches updated (${PREV_PATCHES:0:8} -> ${PATCHES_SHA:0:8})")
+            [ "$PATCH_LEVEL" != "$PREV_PATCH_LEVEL" ] && REASONS+=("patch_level changed (${PREV_PATCH_LEVEL:-none} -> ${PATCH_LEVEL})")
+          fi
+
+          if [ "${#REASONS[@]}" -gt 0 ]; then
+            NEED_BUILD="true"
+            REASON_STR="$(IFS='; '; echo "${REASONS[*]}")"
+          else
+            NEED_BUILD="false"
+            REASON_STR="No upstream changes detected"
+          fi
+
+          echo "need_build=${NEED_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "reason=${REASON_STR}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Daily Shennong BakaSU Check"
+            echo ""
+            echo "- **Decision**: \`need_build=${NEED_BUILD}\` (${REASON_STR})"
+            echo "- **Target**: \`android14-6.1\` / patch level \`${PATCH_LEVEL}\` / 4k / BakaSU + SUSFS + BPF"
+            echo ""
+            echo "| Component | Previous | Current | Changed |"
+            echo "|---|---|---|---|"
+            echo "| BakaSU | \`${PREV_BAKASU:0:12}\` | \`${BAKASU_SHA:0:12}\` | $([ "$BAKASU_SHA" != "$PREV_BAKASU" ] && echo "YES" || echo "no") |"
+            echo "| SUSFS (android14-6.1) | \`${PREV_SUSFS:0:12}\` | \`${SUSFS_SHA:0:12}\` | $([ "$SUSFS_SHA" != "$PREV_SUSFS" ] && echo "YES" || echo "no") |"
+            echo "| kernel_patches | \`${PREV_PATCHES:0:12}\` | \`${PATCHES_SHA:0:12}\` | $([ "$PATCHES_SHA" != "$PREV_PATCHES" ] && echo "YES" || echo "no") |"
+            echo "| os_patch_level | \`${PREV_PATCH_LEVEL}\` | \`${PATCH_LEVEL}\` | $([ "$PATCH_LEVEL" != "$PREV_PATCH_LEVEL" ] && echo "YES" || echo "no") |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "[*] need_build=${NEED_BUILD} (${REASON_STR})"
+
+      - name: Resolve BakaSU Manager APK
+        id: manager
+        if: steps.resolve.outputs.need_build == 'true'
+        uses: ./.github/actions/resolve-managers
+        with:
+          root_flavor: BakaSU
+          bakasu_commit: ${{ steps.resolve.outputs.bakasu_commit }}
+          allow_fallback: 'true'
+
+  stock-configs:
+    name: Fetch Stock GKI Config (android14-6.1)
+    needs: check
+    if: needs.check.outputs.need_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Resolve Upstream Prebuilt Revisions
+        id: heads
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://android.googlesource.com/kernel/prebuilts/6.1/arm64"
+          MAIN_HEAD="$(curl -fsSL --retry 3 --max-time 30 "${BASE}/+refs/heads/main?format=JSON" | tail -n +2 | jq -r --arg r "refs/heads/main" '.[$r].value // empty' || true)"
+          REL_HEAD="$(curl -fsSL --retry 3 --max-time 30 "${BASE}/+refs/heads/android14-release?format=JSON" | tail -n +2 | jq -r --arg r "refs/heads/android14-release" '.[$r].value // empty' || true)"
+          HASH_INPUT="6.1:${MAIN_HEAD}:${REL_HEAD}"$'\n'
+          echo "6.1=${MAIN_HEAD}${REL_HEAD}" > "${RUNNER_TEMP}/stock-heads.txt"
+          CACHE_KEY="stock-configs-v1-$(printf '%s' "$HASH_INPUT" | sha256sum | cut -d' ' -f1)"
+          echo "cache_key=${CACHE_KEY}" >> "$GITHUB_OUTPUT"
+          echo "[*] 6.1 (android14): main=${MAIN_HEAD:0:12} release=${REL_HEAD:0:12}"
+
+      - name: Restore Stock Config Cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/stock-configs
+          key: ${{ steps.heads.outputs.cache_key }}
+          restore-keys: |
+            stock-configs-v1-
+
+      - name: Fetch Stock Kernel and Extract Config
+        shell: bash
+        run: |
+          set -uo pipefail
+          STOCK_DIR="${RUNNER_TEMP}/stock-configs"
+          mkdir -p "$STOCK_DIR"
+          CUR_HEAD="$(grep -m1 '^6.1=' "${RUNNER_TEMP}/stock-heads.txt" | cut -d= -f2- || true)"
+          OUT4="${STOCK_DIR}/stock_6.1.config"
+
+          if [ -f "$OUT4" ] && [ -n "$CUR_HEAD" ] \
+             && [ "$(cat "${STOCK_DIR}/heads/6.1.head" 2>/dev/null || true)" = "$CUR_HEAD" ]; then
+            echo "[+] 6.1: cache hit, upstream unchanged"
+            exit 0
+          fi
+
+          BASE="https://android.googlesource.com/kernel/prebuilts/6.1/arm64"
+          for REF in "refs/heads/main" "refs/heads/android14-release"; do
+            URL="${BASE}/+/${REF}/kernel-6.1-gz?format=TEXT"
+            echo "[*] Downloading kernel-6.1-gz @ ${REF}"
+            if curl -fsSL --retry 3 --retry-delay 5 --max-time 600 "$URL" | base64 -d > "${OUT4}.img" && [ -s "${OUT4}.img" ]; then
+              if sh .github/scripts/extract-ikconfig "${OUT4}.img" > "$OUT4" && [ -s "$OUT4" ]; then
+                rm -f "${OUT4}.img"
+                mkdir -p "${STOCK_DIR}/heads"
+                printf '%s' "$CUR_HEAD" > "${STOCK_DIR}/heads/6.1.head"
+                echo "[+] Extracted stock_6.1.config"
+                exit 0
+              fi
+              echo "[!] extract-ikconfig failed for kernel-6.1-gz @ ${REF}" >&2
+            fi
+            rm -f "${OUT4}.img"
+          done
+          echo "::error title=stock-configs::could not fetch stock config for 6.1" >&2
+          exit 1
+
+      - name: Save Stock Config Cache
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/stock-configs
+          key: ${{ steps.heads.outputs.cache_key }}
+
+      - name: Upload Stock Configs Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: stock-configs-android14-6-1
+          path: ${{ runner.temp }}/stock-configs/stock_*.config
+          if-no-files-found: error
+
+  build:
+    name: Build 6.1-android14 BakaSU GKI
+    needs: [check, stock-configs]
+    if: needs.check.outputs.need_build == 'true'
+    uses: ./.github/workflows/prepare.yml
+    with:
+      config_file: .github/config/android14-6.1.json
+      feature_set: ${{ needs.check.outputs.feature_set }}
+      susfs_commit: ${{ needs.check.outputs.susfs_commit }}
+      root_flavor: bakasu
+      root_commit: ${{ needs.check.outputs.bakasu_commit }}
+      nomount_commit: ${{ needs.check.outputs.nomount_commit }}
+      kernel_patches_commit: ${{ needs.check.outputs.kernel_patches_commit }}
+      anykernel3_commit: ${{ needs.check.outputs.anykernel3_commit }}
+      droidspaces_commit: ${{ needs.check.outputs.droidspaces_commit }}
+      brand_name: Wild
+      keep_kmi: true
+      allow_version_mismatch: false
+      os_patch_level: ${{ needs.check.outputs.os_patch_level }}
+      variant: BakaSU
+      page_size: 4k
+    secrets: inherit
+
+  publish-release:
+    name: Package AnyKernel3 & Publish Release
+    needs: [check, build]
+    if: needs.check.outputs.need_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Download Kernel Artifacts
+        uses: actions/download-artifact@v7
+        with:
+          path: artifacts
+          pattern: '*-BakaSU-*'
+
+      - name: Download Matching BakaSU Manager APK
+        id: apks
+        uses: ./.github/actions/list-manager-apks
+        with:
+          manager_list: ${{ needs.check.outputs.manager_list }}
+
+      - name: Package Ready-to-Flash AnyKernel3 ZIP and Release Notes
+        id: pkg
+        shell: bash
+        env:
+          BAKASU_SHA: ${{ needs.check.outputs.bakasu_commit }}
+          SUSFS_SHA: ${{ needs.check.outputs.susfs_commit }}
+          PATCHES_SHA: ${{ needs.check.outputs.kernel_patches_commit }}
+          PATCH_LEVEL: ${{ needs.check.outputs.os_patch_level }}
+          REASON: ${{ needs.check.outputs.reason }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          AK3_DIR="$(find artifacts -maxdepth 2 -type d -name '*-BakaSU-AnyKernel3' | sed -n '1p')"
+          if [ -z "$AK3_DIR" ] || [ ! -f "$AK3_DIR/anykernel.sh" ] || [ ! -f "$AK3_DIR/Image" ]; then
+            echo "::error::Missing valid AnyKernel3 artifact directory (found: ${AK3_DIR:-none})" >&2
+            find artifacts -maxdepth 3 >&2 || true
+            exit 1
+          fi
+
+          AK3_NAME="$(basename "$AK3_DIR")"
+          ZIP_NAME="${AK3_NAME}.zip"
+          (cd "$AK3_DIR" && zip -r -9 "${GITHUB_WORKSPACE}/dist/${ZIP_NAME}" .)
+          echo "[+] Packaged dist/${ZIP_NAME}"
+
+          APK_FILE="$(find manager_apks -maxdepth 1 -type f -name '*.apk' | sed -n '1p')"
+          if [ -n "$APK_FILE" ]; then
+            cp "$APK_FILE" dist/
+            APK_NAME="$(basename "$APK_FILE")"
+            echo "[+] Copied dist/${APK_NAME}"
+          else
+            APK_NAME="(none)"
+            echo "::warning::No BakaSU manager APK found in manager_apks/"
+          fi
+
+          SUMMARY_FILE="$(find artifacts -type f -name 'build-summary-*.md' | sed -n '1p' || true)"
+
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          ls -lh dist/
+
+          BUILD_DATE="$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M CST')"
+          {
+            echo "# Xiaomi 14 Pro (shennong) Daily BakaSU GKI"
+            echo ""
+            echo "<!-- BAKASU_SHA=${BAKASU_SHA} -->"
+            echo "<!-- SUSFS_SHA=${SUSFS_SHA} -->"
+            echo "<!-- PATCHES_SHA=${PATCHES_SHA} -->"
+            echo "<!-- PATCH_LEVEL=${PATCH_LEVEL} -->"
+            echo ""
+            echo "- **Build Time**: ${BUILD_DATE}"
+            echo "- **Trigger Reason**: ${REASON}"
+            echo "- **Workflow Run**: ${RUN_URL}"
+            echo "- **AnyKernel3 ZIP (Kernel Flasher / TWRP direct flash)**: \`${ZIP_NAME}\`"
+            echo "- **Matching Manager APK**: \`${APK_NAME}\`"
+            echo ""
+            echo "### Upstream Commits"
+            echo "- **BakaSU**: \`${BAKASU_SHA}\`"
+            echo "- **SUSFS (gki-android14-6.1)**: \`${SUSFS_SHA}\`"
+            echo "- **kernel_patches**: \`${PATCHES_SHA}\`"
+            echo "- **os_patch_level**: \`${PATCH_LEVEL}\`"
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo '```'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+            if [ -n "$SUMMARY_FILE" ] && [ -f "$SUMMARY_FILE" ]; then
+              echo ""
+              echo "<details>"
+              echo "<summary>Build Summary & Verified Metadata</summary>"
+              echo ""
+              cat "$SUMMARY_FILE"
+              echo ""
+              echo "</details>"
+            fi
+          } > release-notes.md
+
+          echo "title=Shennong BakaSU GKI (${PATCH_LEVEL}) — ${BUILD_DATE}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or Update Rolling GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: ${{ steps.pkg.outputs.title }}
+        run: |
+          set -euo pipefail
+          TAG="daily-shennong-bakasu"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            OLD_ASSETS="$(gh release view "$TAG" --json assets --jq '.assets[].name' || true)"
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file release-notes.md --latest
+
+            while IFS= read -r OLD; do
+              [ -n "$OLD" ] || continue
+              if [ ! -f "dist/${OLD}" ]; then
+                echo "[*] Removing stale asset: ${OLD}"
+                gh release delete-asset "$TAG" "$OLD" --yes || true
+              fi
+            done <<< "$OLD_ASSETS"
+          else
+            gh release create "$TAG" dist/* \
+              --title "$TITLE" \
+              --notes-file release-notes.md \
+              --latest
+          fi
